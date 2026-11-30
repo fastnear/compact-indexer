@@ -1,5 +1,15 @@
+//! Indexes fungible-token, NFT, staking and access-key changes into Redis, and queues the touched
+//! balances on `ft_updates` for `update-balances`.
+//!
+//! Health endpoint environment:
+//!   INDEXER_HEALTH_PORT               port serving `GET /indexer-health` (default 3040). Returns
+//!                                     200 while the last block written to Redis is younger than
+//!                                     the limit below, 503 otherwise
+//!   INDEXER_HEALTH_MAX_LATENCY_SEC    that limit, in seconds (default 15)
+
 mod click;
 mod common;
+mod health;
 mod redis_db;
 
 use crate::click::{extract_rows, ActionKind, ActionRow, EventRow, ReceiptStatus};
@@ -89,6 +99,15 @@ async fn main() {
 
     tracing::log::info!(target: PROJECT_ID, "Starting FT Redis Indexer");
 
+    // Bound before anything that can block on Redis or neardata, so a start-up that hangs there
+    // reports 503 rather than refusing connections.
+    let health = health::serve_from_env(
+        "final",
+        "INDEXER_HEALTH_PORT",
+        "INDEXER_HEALTH_MAX_LATENCY_SEC",
+        PROJECT_ID,
+    );
+
     let mut write_redis_db = RedisDB::new(Some(
         env::var("WRITE_REDIS_URL").expect("Missing env WRITE_REDIS_URL"),
     ))
@@ -147,7 +166,7 @@ async fn main() {
     config.num_lookahead_threads = num_lookahead_threads;
     tokio::spawn(fetcher::start_fetcher(config, sender, is_running.clone()));
 
-    listen_blocks(receiver, write_redis_db, chain_id).await;
+    listen_blocks(receiver, write_redis_db, chain_id, &health).await;
 
     // The fetcher only stops on its own when it fails. Exit with an error so it gets restarted.
     if is_running.load(Ordering::SeqCst) {
@@ -159,6 +178,7 @@ async fn listen_blocks(
     mut stream: mpsc::Receiver<BlockWithTxHashes>,
     mut redis_db: RedisDB,
     chain_id: ChainId,
+    health: &health::StreamHealth,
 ) {
     while let Some(streamer_message) = stream.recv().await {
         let block_height = streamer_message.block.header.height;
@@ -239,6 +259,8 @@ async fn listen_blocks(
                     .arg("ft_updates")
                     .arg(json!({
                         "block_height": block_height,
+                        // Lets `update-balances` report how old its oldest pending update is.
+                        "block_timestamp": block_timestamp,
                         "pairs": ft_pairs.iter().map(|pair| format!("{}:{}", pair.token_id, pair.account_id)).collect::<Vec<_>>(),
                         "accounts": &accounts
                     }).to_string())
@@ -248,6 +270,7 @@ async fn listen_blocks(
             pipe.query_async(connection).await
         });
         res.expect("Failed to update");
+        health.record(block_timestamp, block_height);
     }
 }
 

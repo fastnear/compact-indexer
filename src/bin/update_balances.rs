@@ -1,10 +1,21 @@
+//! Applies the balance updates `ft-red` queues on `ft_updates`.
+//!
+//! Health endpoint environment (separate names from `ft-red`, which reads the same `.env`):
+//!   BALANCES_HEALTH_PORT              port serving `GET /indexer-health` (default 3040, the
+//!                                     same default as `ft-red`: set one of them when both run
+//!                                     on one host). Returns 200 while the balances are no further
+//!                                     behind the chain than the limit below, 503 otherwise
+//!   BALANCES_HEALTH_MAX_LATENCY_SEC   that limit, in seconds (default 15)
+
 mod common;
+mod health;
 mod redis_db;
 mod rpc;
 
 use redis_db::RedisDB;
 use std::collections::HashSet;
 use std::env;
+use std::time::Duration;
 
 use crate::rpc::*;
 use dotenv::dotenv;
@@ -22,8 +33,99 @@ pub struct PairUpdate {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct BlockUpdate {
     pub block_height: BlockHeight,
+    /// Header timestamp (unix nanos) of the block. Absent in entries queued by an `ft-red` that
+    /// predates the health endpoint.
+    pub block_timestamp: Option<u64>,
     pub pairs: Vec<String>,
     pub accounts: Option<Vec<String>>,
+}
+
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const HEALTH_POLL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The block the balances are current up to, as `(header timestamp in unix nanos, height)`.
+///
+/// While updates are pending, that is the oldest one still queued. With an empty queue it is the
+/// last block `ft-red` indexed, so the balances also read as stale when `ft-red` itself stops.
+/// `None` means it cannot be told: a pending entry without a timestamp, or nothing indexed yet.
+fn freshness_reference(
+    oldest_pending: Option<&str>,
+    latest_block_time: Option<&str>,
+    latest_block: Option<&str>,
+) -> Option<(u64, BlockHeight)> {
+    match oldest_pending {
+        Some(entry) => {
+            let update: BlockUpdate = serde_json::from_str(entry).ok()?;
+            Some((update.block_timestamp?, update.block_height))
+        }
+        None => Some((
+            latest_block_time?.parse().ok()?,
+            latest_block.and_then(|s| s.parse().ok()).unwrap_or(0),
+        )),
+    }
+}
+
+/// Keeps `health` pointed at `freshness_reference`.
+///
+/// This cannot be done from the main loop: its connection is parked in `BLMOVE` for as long as
+/// the queue is empty, which is the same whether everything is applied or `ft-red` is down.
+/// A poll that fails leaves the previous block in place, which then ages into unhealthy by itself.
+async fn poll_freshness(redis_url: String, health: std::sync::Arc<health::StreamHealth>) {
+    let client = redis::Client::open(redis_url).expect("Invalid Redis URL");
+    let mut connection = None;
+    let mut failing = false;
+    loop {
+        let poll = async {
+            if connection.is_none() {
+                connection = Some(client.get_multiplexed_async_connection().await?);
+            }
+            let reply: (Option<String>, Option<String>, Option<String>) = redis::pipe()
+                .cmd("LINDEX")
+                .arg("ft_updates")
+                .arg(0)
+                .cmd("GET")
+                .arg("meta:latest_block_time")
+                .cmd("GET")
+                .arg("meta:latest_block")
+                .query_async(connection.as_mut().unwrap())
+                .await?;
+            redis::RedisResult::Ok(reply)
+        };
+        let error = match tokio::time::timeout(HEALTH_POLL_TIMEOUT, poll).await {
+            Ok(Ok((oldest_pending, latest_block_time, latest_block))) => {
+                match freshness_reference(
+                    oldest_pending.as_deref(),
+                    latest_block_time.as_deref(),
+                    latest_block.as_deref(),
+                ) {
+                    Some((block_timestamp, block_height)) => {
+                        health.record(block_timestamp, block_height)
+                    }
+                    None => health.clear(),
+                }
+                None
+            }
+            Ok(Err(err)) => Some(err.to_string()),
+            Err(_) => Some("timed out".to_string()),
+        };
+        match error {
+            Some(error) => {
+                connection = None;
+                // Once per outage, not once per second.
+                if !failing {
+                    tracing::log::warn!(target: PROJECT_ID, "Health poll failed, retrying every {:?}: {}", HEALTH_POLL_INTERVAL, error);
+                }
+                failing = true;
+            }
+            None => {
+                if failing {
+                    tracing::log::info!(target: PROJECT_ID, "Health poll recovered");
+                }
+                failing = false;
+            }
+        }
+        tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
+    }
 }
 
 pub struct Config {
@@ -41,10 +143,16 @@ async fn main() {
 
     tracing::log::info!(target: PROJECT_ID, "Starting Balance updater");
 
-    let mut redis_db = RedisDB::new(Some(
-        env::var("WRITE_REDIS_URL").expect("Missing env WRITE_REDIS_URL"),
-    ))
-    .await;
+    let redis_url = env::var("WRITE_REDIS_URL").expect("Missing env WRITE_REDIS_URL");
+    let health = health::serve_from_env(
+        "balances",
+        "BALANCES_HEALTH_PORT",
+        "BALANCES_HEALTH_MAX_LATENCY_SEC",
+        PROJECT_ID,
+    );
+    tokio::spawn(poll_freshness(redis_url.clone(), health));
+
+    let mut redis_db = RedisDB::new(Some(redis_url)).await;
 
     let config = Config {
         max_top_holders_count: env::var("MAX_TOP_HOLDERS_COUNT")
@@ -310,5 +418,57 @@ async fn update_balances(
     if backfill {
         let path = env::var("BACKFILL_FILE").expect("BACKFILL_FILE is not set");
         std::fs::remove_file(path).expect("Failed to remove backfill file");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn balances_are_as_fresh_as_the_oldest_pending_update() {
+        let pending = r#"{"block_height":100,"block_timestamp":5000,"pairs":[],"accounts":null}"#;
+        // A pending update wins over ft-red's head: the balances are only good up to it.
+        assert_eq!(
+            freshness_reference(Some(pending), Some("9000"), Some("104")),
+            Some((5000, 100))
+        );
+    }
+
+    #[test]
+    fn an_empty_queue_is_as_fresh_as_ft_red() {
+        assert_eq!(
+            freshness_reference(None, Some("9000"), Some("104")),
+            Some((9000, 104))
+        );
+        // ft-red has not indexed anything yet.
+        assert_eq!(freshness_reference(None, None, None), None);
+        assert_eq!(
+            freshness_reference(None, Some("garbage"), Some("104")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_pending_update_without_a_timestamp_is_unknown() {
+        // Queued by an ft-red that predates the health endpoint. Falling back to ft-red's head
+        // here would report a long backlog as fresh.
+        let old = r#"{"block_height":100,"pairs":["t:a"],"accounts":["a"]}"#;
+        assert_eq!(
+            freshness_reference(Some(old), Some("9000"), Some("104")),
+            None
+        );
+        assert_eq!(
+            freshness_reference(Some("not json"), Some("9000"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn entries_from_an_old_ft_red_still_parse() {
+        let old = r#"{"block_height":100,"pairs":["t:a"],"accounts":["a"]}"#;
+        let update: BlockUpdate = serde_json::from_str(old).unwrap();
+        assert_eq!(update.block_timestamp, None);
+        assert_eq!(update.pairs, vec!["t:a".to_string()]);
     }
 }
