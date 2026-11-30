@@ -4,7 +4,7 @@ use fastnear_primitives::near_primitives::hash::CryptoHash;
 use fastnear_primitives::near_primitives::types::AccountId;
 use fastnear_primitives::near_primitives::views::{
     AccessKeyPermissionView, ActionView, ExecutionOutcomeView, ExecutionStatusView,
-    ReceiptEnumView, ReceiptView,
+    ReceiptEnumView, ReceiptView, TransactionEnvelopeView,
 };
 use serde::Deserialize;
 
@@ -110,6 +110,87 @@ pub fn parse_event(event: &str) -> Option<Event> {
     Some(event)
 }
 
+fn receipt_status(execution_status: &ExecutionStatusView) -> ReceiptStatus {
+    match execution_status {
+        ExecutionStatusView::Unknown => ReceiptStatus::Failure,
+        ExecutionStatusView::Failure(_) => ReceiptStatus::Failure,
+        ExecutionStatusView::SuccessValue(_) => ReceiptStatus::Success,
+        ExecutionStatusView::SuccessReceiptId(_) => ReceiptStatus::Success,
+    }
+}
+
+/// What the event rows of one execution share: a receipt's run, or an external call's own run.
+struct EventContext<'a> {
+    block_height: u64,
+    block_hash: &'a str,
+    block_timestamp: u64,
+    /// The receipt id, or the transaction id of an external call.
+    receipt_id: &'a str,
+    receipt_index: u16,
+    signer_id: &'a str,
+    signer_public_key: &'a str,
+    predecessor_id: &'a str,
+    account_id: &'a str,
+    status: ReceiptStatus,
+}
+
+fn push_event_rows(event_rows: &mut Vec<EventRow>, logs: Vec<String>, context: &EventContext) {
+    for (log_index, log) in logs.into_iter().enumerate() {
+        if !log.starts_with(EVENT_LOG_PREFIX) {
+            continue;
+        }
+        let log_index = u16::try_from(log_index).expect("Log index overflow");
+        let Some(mut event) = parse_event(&log.as_str()[EVENT_LOG_PREFIX.len()..]) else {
+            continue;
+        };
+        let Some(data) = event.data.take().map(|mut data| data.remove(0)) else {
+            continue;
+        };
+        event_rows.push(EventRow {
+            block_height: context.block_height,
+            block_hash: context.block_hash.to_string(),
+            block_timestamp: context.block_timestamp,
+            receipt_id: context.receipt_id.to_string(),
+            receipt_index: context.receipt_index,
+            log_index,
+            signer_id: context.signer_id.to_string(),
+            signer_public_key: context.signer_public_key.to_string(),
+            predecessor_id: context.predecessor_id.to_string(),
+            account_id: context.account_id.to_string(),
+            status: context.status,
+
+            version: event.version,
+            standard: event.standard,
+            event: event.event,
+            data_account_id: data
+                .account_id
+                .as_ref()
+                .map(|account_id| account_id.to_string()),
+            data_owner_id: data.owner_id.as_ref().map(|owner_id| owner_id.to_string()),
+            data_old_owner_id: data
+                .old_owner_id
+                .as_ref()
+                .map(|old_owner_id| old_owner_id.to_string()),
+            data_new_owner_id: data
+                .new_owner_id
+                .as_ref()
+                .map(|new_owner_id| new_owner_id.to_string()),
+            data_liquidation_account_id: data
+                .liquidation_account_id
+                .as_ref()
+                .map(|liquidation_account_id| liquidation_account_id.to_string()),
+            data_authorized_id: data
+                .authorized_id
+                .as_ref()
+                .map(|authorized_id| authorized_id.to_string()),
+            data_token_ids: data.token_ids.clone().unwrap_or_default(),
+            data_token_id: data.token_id,
+            data_position: data.position,
+            data_amount: data.amount.as_ref().and_then(|amount| amount.parse().ok()),
+        });
+    }
+}
+
 pub fn extract_rows(msg: BlockWithTxHashes) -> (Vec<ActionRow>, Vec<EventRow>) {
     let mut action_rows = vec![];
     let mut event_rows = vec![];
@@ -120,6 +201,34 @@ pub fn extract_rows(msg: BlockWithTxHashes) -> (Vec<ActionRow>, Vec<EventRow>) {
 
     let mut receipt_index: u16 = 0;
     for shard in msg.shards {
+        // An external call runs its contract in the transaction's own outcome, so the events
+        // it logs are there and not on any receipt. The contract stands in for the signer and
+        // the predecessor, as it does on the receipts the call sends. The rows take the
+        // transaction id as their `receipt_id`; the call is not a receipt, so they share the
+        // `receipt_index` of the next receipt and do not advance it.
+        for tx in shard.chunk.into_iter().flat_map(|chunk| chunk.transactions) {
+            let TransactionEnvelopeView::Unsigned(call) = tx.transaction else {
+                continue;
+            };
+            let contract_id = call.contract_id.to_string();
+            let outcome = tx.outcome.execution_outcome.outcome;
+            push_event_rows(
+                &mut event_rows,
+                outcome.logs,
+                &EventContext {
+                    block_height,
+                    block_hash: &block_hash,
+                    block_timestamp,
+                    receipt_id: &call.transaction_id.to_string(),
+                    receipt_index,
+                    signer_id: &contract_id,
+                    signer_public_key: "",
+                    predecessor_id: &contract_id,
+                    account_id: &contract_id,
+                    status: receipt_status(&outcome.status),
+                },
+            );
+        }
         for outcome in shard.receipt_execution_outcomes {
             let ReceiptView {
                 predecessor_id,
@@ -140,12 +249,7 @@ pub fn extract_rows(msg: BlockWithTxHashes) -> (Vec<ActionRow>, Vec<EventRow>) {
             } = outcome.execution_outcome.outcome;
             let tokens_burnt = tokens_burnt.as_yoctonear();
             let gas_burnt = gas_burnt.as_gas();
-            let status = match &execution_status {
-                ExecutionStatusView::Unknown => ReceiptStatus::Failure,
-                ExecutionStatusView::Failure(_) => ReceiptStatus::Failure,
-                ExecutionStatusView::SuccessValue(_) => ReceiptStatus::Success,
-                ExecutionStatusView::SuccessReceiptId(_) => ReceiptStatus::Success,
-            };
+            let status = receipt_status(&execution_status);
             let return_value_int = extract_return_value_int(execution_status);
             match receipt {
                 ReceiptEnumView::Action {
@@ -156,67 +260,28 @@ pub fn extract_rows(msg: BlockWithTxHashes) -> (Vec<ActionRow>, Vec<EventRow>) {
                     ..
                 } => {
                     let gas_price = gas_price.as_yoctonear();
-                    for (log_index, log) in logs.into_iter().enumerate() {
-                        if log.starts_with(EVENT_LOG_PREFIX) {
-                            let log_index = u16::try_from(log_index).expect("Log index overflow");
-                            let event = parse_event(&log.as_str()[EVENT_LOG_PREFIX.len()..]);
-                            if let Some(mut event) = event {
-                                let data = event.data.take().map(|mut data| data.remove(0));
-                                if let Some(data) = data {
-                                    event_rows.push(EventRow {
-                                        block_height,
-                                        block_hash: block_hash.clone(),
-                                        block_timestamp,
-                                        receipt_id: receipt_id.clone(),
-                                        receipt_index,
-                                        log_index,
-                                        signer_id: signer_id.to_string(),
-                                        signer_public_key: signer_public_key.to_string(),
-                                        predecessor_id: predecessor_id.clone(),
-                                        account_id: account_id.clone(),
-                                        status,
-
-                                        version: event.version,
-                                        standard: event.standard,
-                                        event: event.event,
-                                        data_account_id: data
-                                            .account_id
-                                            .as_ref()
-                                            .map(|account_id| account_id.to_string()),
-                                        data_owner_id: data
-                                            .owner_id
-                                            .as_ref()
-                                            .map(|owner_id| owner_id.to_string()),
-                                        data_old_owner_id: data
-                                            .old_owner_id
-                                            .as_ref()
-                                            .map(|old_owner_id| old_owner_id.to_string()),
-                                        data_new_owner_id: data
-                                            .new_owner_id
-                                            .as_ref()
-                                            .map(|new_owner_id| new_owner_id.to_string()),
-                                        data_liquidation_account_id: data
-                                            .liquidation_account_id
-                                            .as_ref()
-                                            .map(|liquidation_account_id| {
-                                                liquidation_account_id.to_string()
-                                            }),
-                                        data_authorized_id: data
-                                            .authorized_id
-                                            .as_ref()
-                                            .map(|authorized_id| authorized_id.to_string()),
-                                        data_token_ids: data.token_ids.clone().unwrap_or_default(),
-                                        data_token_id: data.token_id,
-                                        data_position: data.position,
-                                        data_amount: data
-                                            .amount
-                                            .as_ref()
-                                            .and_then(|amount| amount.parse().ok()),
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    let signer_id = signer_id.to_string();
+                    // Absent on receipts in the chain of an external call, which no key signed.
+                    let signer_public_key = signer_public_key
+                        .as_ref()
+                        .map(|public_key| public_key.to_string())
+                        .unwrap_or_default();
+                    push_event_rows(
+                        &mut event_rows,
+                        logs,
+                        &EventContext {
+                            block_height,
+                            block_hash: &block_hash,
+                            block_timestamp,
+                            receipt_id: &receipt_id,
+                            receipt_index,
+                            signer_id: &signer_id,
+                            signer_public_key: &signer_public_key,
+                            predecessor_id: &predecessor_id,
+                            account_id: &account_id,
+                            status,
+                        },
+                    );
 
                     for (action_index, action) in actions.into_iter().enumerate() {
                         let action_index =
@@ -229,8 +294,8 @@ pub fn extract_rows(msg: BlockWithTxHashes) -> (Vec<ActionRow>, Vec<EventRow>) {
                             receipt_id: receipt_id.clone(),
                             receipt_index,
                             action_index,
-                            signer_id: signer_id.to_string(),
-                            signer_public_key: signer_public_key.to_string(),
+                            signer_id: signer_id.clone(),
+                            signer_public_key: signer_public_key.clone(),
                             predecessor_id: predecessor_id.clone(),
                             account_id: account_id.clone(),
                             status,
